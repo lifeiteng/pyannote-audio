@@ -74,6 +74,10 @@ class DiarizeOutput:
     # sorted in speaker_diarization.labels() order
     speaker_embeddings: np.ndarray | None = None
 
+    # per-speaker clustering confidence
+    # {speaker_label: {"mean_score": float, "min_score": float,
+    #                   "num_embeddings": int, "absorbed": [...]}}
+    cluster_confidence: dict | None = None
 
     def serialize(self) -> dict[str, Any]:
         """Serialize diarization output
@@ -637,7 +641,7 @@ class SpeakerDiarization(SpeakerDiarizationMixin, Pipeline):
         hook("embeddings", embeddings)
         #   shape: (num_chunks, local_num_speakers, dimension)
 
-        hard_clusters, _, centroids = self.clustering(
+        hard_clusters, soft_clusters, centroids = self.clustering(
             embeddings=embeddings,
             segmentations=binarized_segmentations,
             num_clusters=num_speakers,
@@ -647,6 +651,7 @@ class SpeakerDiarization(SpeakerDiarizationMixin, Pipeline):
             frames=self._segmentation.model.receptive_field,  # <== for oracle clustering
         )
         # hard_clusters: (num_chunks, num_speakers)
+        # soft_clusters: (num_chunks, num_speakers, num_clusters)
         # centroids: (num_speakers, dimension)
 
         # number of detected clusters is the number of different speakers
@@ -772,16 +777,96 @@ class SpeakerDiarization(SpeakerDiarizationMixin, Pipeline):
             [inverse_mapping[label] for label in diarization.labels()]
         ]
 
+        # compute per-speaker clustering confidence from soft_clusters
+        cluster_confidence = self._compute_cluster_confidence(
+            hard_clusters, soft_clusters, inactive_speakers, mapping,
+            sliding_window=segmentations.sliding_window,
+        )
+
         output = DiarizeOutput(
             speaker_diarization=diarization,
             exclusive_speaker_diarization=exclusive_diarization,
             speaker_embeddings=centroids,
+            cluster_confidence=cluster_confidence,
         )
 
         if self.legacy:
             return output.speaker_diarization
 
         return output
+
+    def _compute_cluster_confidence(
+        self,
+        hard_clusters: np.ndarray,
+        soft_clusters: np.ndarray,
+        inactive_speakers: np.ndarray,
+        mapping: dict,
+        sliding_window=None,
+    ) -> dict:
+        """Compute per-speaker clustering confidence from soft assignment scores.
+
+        Returns dict keyed by speaker label (e.g. "SPEAKER_00") with:
+        - mean_score: average soft assignment score for this speaker's embeddings
+        - min_score: minimum soft assignment score (worst-assigned embedding)
+        - num_embeddings: number of active embedding chunks assigned to this speaker
+        - absorbed: list of small clusters that were force-merged into this speaker
+        """
+        num_clusters = soft_clusters.shape[2] if soft_clusters.ndim == 3 else 0
+        confidence = {}
+
+        # collect merge log from clustering module (if available)
+        merge_log = getattr(self.clustering, "_merge_log", [])
+        vbx_log = getattr(self.clustering, "_vbx_log", None)
+
+        for label, cluster_idx in {v: k for k, v in mapping.items()}.items():
+            if not isinstance(cluster_idx, (int, np.integer)) or cluster_idx < 0:
+                continue
+            if cluster_idx >= num_clusters:
+                continue
+
+            # find all active embeddings assigned to this cluster
+            mask = (hard_clusters == cluster_idx) & (~inactive_speakers)
+            scores = soft_clusters[mask, cluster_idx] if mask.any() else np.array([])
+
+            # collect absorbed small clusters targeting this cluster (AHC only)
+            absorbed = [
+                {"size": m["small_cluster_size"], "distance": m["merge_distance"]}
+                for m in merge_log
+                if m["target_large_cluster"] == cluster_idx
+            ]
+
+            confidence[label] = {
+                "mean_score": float(np.mean(scores)) if len(scores) > 0 else 0.0,
+                "min_score": float(np.min(scores)) if len(scores) > 0 else 0.0,
+                "num_embeddings": int(mask.sum()),
+                "absorbed": absorbed,
+            }
+
+        # attach VBx-level info (dropped speakers, priors)
+        # 把 chunk_indices 转换为实际时间段
+        if vbx_log and sliding_window is not None:
+            sw_start = sliding_window.start
+            sw_step = sliding_window.step
+            sw_dur = sliding_window.duration
+
+            def _convert_chunks_to_time(cluster_list):
+                for dc in cluster_list:
+                    chunks = dc.get("chunk_indices", [])
+                    if chunks:
+                        times = [round(sw_start + ci * sw_step, 2) for ci in chunks]
+                        dc["time_positions"] = sorted(times)
+                        dc["time_range"] = [
+                            round(min(times), 2),
+                            round(max(times) + sw_dur, 2),
+                        ]
+                    dc.pop("chunk_indices", None)
+
+            _convert_chunks_to_time(vbx_log.get("dropped_clusters", []))
+            confidence["_vbx"] = vbx_log
+        elif vbx_log:
+            confidence["_vbx"] = vbx_log
+
+        return confidence
 
     def get_metric(self) -> GreedyDiarizationErrorRate:
         return GreedyDiarizationErrorRate(**self.der_variant)

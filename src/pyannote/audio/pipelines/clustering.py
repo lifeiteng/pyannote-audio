@@ -456,6 +456,7 @@ class AgglomerativeClustering(BaseClustering):
 
         small_clusters = cluster_unique[cluster_counts < min_cluster_size]
         if len(small_clusters) == 0:
+            self._merge_log = []
             return clusters
 
         # re-assign each small cluster to the most similar large cluster based on their respective centroids
@@ -472,7 +473,16 @@ class AgglomerativeClustering(BaseClustering):
             ]
         )
         centroids_cdist = cdist(large_centroids, small_centroids, metric=self.metric)
+
+        self._merge_log = []
         for small_k, large_k in enumerate(np.argmin(centroids_cdist, axis=0)):
+            self._merge_log.append({
+                "small_cluster_id": int(small_clusters[small_k]),
+                "small_cluster_size": int(cluster_counts[cluster_unique == small_clusters[small_k]][0]),
+                "target_large_cluster": int(large_clusters[large_k]),
+                "merge_distance": float(centroids_cdist[large_k, small_k]),
+                "all_distances": centroids_cdist[:, small_k].tolist(),
+            })
             clusters[clusters == small_clusters[small_k]] = large_clusters[large_k]
 
         # re-number clusters from 0 to num_large_clusters
@@ -581,7 +591,7 @@ class VBxClustering(BaseClustering):
         
         constrained_assignment = self.constrained_assignment
 
-        train_embeddings, _, _ = self.filter_embeddings(
+        train_embeddings, train_chunk_idx, train_speaker_idx = self.filter_embeddings(
             embeddings, segmentations=segmentations
         )
 
@@ -616,8 +626,65 @@ class VBxClustering(BaseClustering):
         )
 
         num_chunks, num_speakers, dimension = embeddings.shape
-        W = q[:, sp > 1e-7] # responsibilities of speakers that VBx kept
+        kept_mask = sp > 1e-7
+        W = q[:, kept_mask] # responsibilities of speakers that VBx kept
         centroids = W.T @ train_embeddings.reshape(-1, dimension) / W.sum(0, keepdims=True).T
+
+        # 记录 VBx 推理细节：被淘汰的说话人及其先验
+        dropped_indices = np.where(~kept_mask)[0].tolist()
+        kept_indices = np.where(kept_mask)[0].tolist()
+
+        # 计算所有 AHC 集群的 centroid（包括被淘汰的）
+        num_ahc = int(np.max(ahc_clusters) + 1)
+        all_ahc_centroids = np.vstack([
+            np.mean(train_embeddings[ahc_clusters == k], axis=0)
+            for k in range(num_ahc)
+        ])
+        all_ahc_centroids_normed = all_ahc_centroids / np.linalg.norm(
+            all_ahc_centroids, axis=1, keepdims=True
+        )
+
+        # 计算 kept centroids（归一化）用于距离比较
+        kept_centroids_normed = centroids / np.linalg.norm(
+            centroids, axis=1, keepdims=True
+        )
+
+        # 为每个被淘汰集群计算：大小、最近 kept 集群距离、时间位置
+        dropped_clusters_info = []
+        for drop_idx in dropped_indices:
+            # 这个 AHC 集群里有哪些 embedding
+            member_mask = ahc_clusters == drop_idx
+            size = int(member_mask.sum())
+            if size == 0:
+                continue
+            # 余弦距离到每个 kept centroid
+            drop_centroid = all_ahc_centroids_normed[drop_idx:drop_idx+1]
+            cos_dist = cdist(drop_centroid, kept_centroids_normed, metric="cosine")[0]
+            nearest_kept_idx = int(np.argmin(cos_dist))
+            # 这些 embedding 对应的 chunk indices（用于定位时间段）
+            member_chunk_indices = train_chunk_idx[member_mask].tolist()
+            dropped_clusters_info.append({
+                "ahc_cluster_id": drop_idx,
+                "size": size,
+                "prior": float(sp[drop_idx]),
+                "nearest_kept_cluster": nearest_kept_idx,
+                "nearest_kept_distance": float(cos_dist[nearest_kept_idx]),
+                "all_kept_distances": cos_dist.tolist(),
+                "chunk_indices": member_chunk_indices,
+            })
+
+        # 按 size 降序排列，大集群优先
+        dropped_clusters_info.sort(key=lambda x: x["size"], reverse=True)
+
+        self._vbx_log = {
+            "num_ahc_clusters": num_ahc,
+            "num_vbx_kept": int(kept_mask.sum()),
+            "num_vbx_dropped": int((~kept_mask).sum()),
+            "speaker_priors": sp.tolist(),
+            "kept_indices": kept_indices,
+            "dropped_indices": dropped_indices,
+            "dropped_clusters": dropped_clusters_info,
+        }
 
         # (optional) K-Means
         # re-cluster with Kmeans only in case the automatically determined
